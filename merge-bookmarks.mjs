@@ -34,31 +34,82 @@ const bestVideoUrl = (variants = []) =>
     .filter((v) => v.content_type === "video/mp4")
     .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0]?.url ?? null;
 
-// fills b.media (and a blank author name) in place from the embed endpoint.
-// tags / nsfw the extension put on the old images carry over to the new ones.
-// on failure b is left untouched.
+// ── fxtwitter lookup (fallback) ────────────────────────────────────────────
+// twitter's embed endpoint hides posts it flags sensitive (they need a login).
+// api.fxtwitter.com (the public FixTweet service) still returns their media.
+// only the public tweet url is sent.
+async function fetchFx(b) {
+  const path = b.tweet_url.match(/x\.com\/([^/]+\/status\/\d+)/)?.[1];
+  if (!path) throw new Error("no tweet path in url");
+  const res = await fetch(`https://api.fxtwitter.com/${path}`, {
+    headers: { "user-agent": "stann.co-bookmark-merge" },
+  });
+  if (!res.ok) throw new Error(`fxtwitter http ${res.status}`);
+  const t = (await res.json()).tweet;
+  if (!t) throw new Error("fxtwitter: not found (deleted or private?)");
+  return {
+    name: t.author?.name,
+    created_at: t.created_timestamp ? new Date(t.created_timestamp * 1000).toISOString() : undefined,
+    media: (t.media?.all ?? []).map((m) =>
+      m.type === "photo"
+        ? { type: "photo", url: m.url.split("?")[0], width: m.width, height: m.height }
+        : {
+            type: m.type === "gif" ? "animated_gif" : "video",
+            url: m.thumbnail_url, // poster frame
+            width: m.width,
+            height: m.height,
+            video_url: m.url,
+          },
+    ),
+  };
+}
+
+// twitter's own embed endpoint, mapped to the same shape as fetchFx.
+async function fetchEmbed(id) {
+  const t = await fetchTweet(id);
+  return {
+    name: t.user?.name,
+    created_at: t.created_at,
+    media: (t.mediaDetails ?? []).map((m) => {
+      const out = {
+        type: m.type, // photo | video | animated_gif
+        url: m.media_url_https,
+        width: m.original_info?.width ?? null,
+        height: m.original_info?.height ?? null,
+      };
+      if (m.type !== "photo") out.video_url = bestVideoUrl(m.video_info?.variants);
+      return out;
+    }),
+  };
+}
+
+// fills b.media (and a blank author name / date) in place: twitter's embed
+// endpoint first, fxtwitter if that hides the post. tags / nsfw the extension
+// put on the old images carry over to the new ones. on failure b is untouched.
 async function fillMedia(b) {
   const id = b.tweet_url.match(/status\/(\d+)/)?.[1];
   if (!id) throw new Error("no tweet id in url");
-  const t = await fetchTweet(id);
+  let t;
+  try {
+    t = await fetchEmbed(id);
+    if (!t.media.length) throw new Error("no media in embed");
+  } catch (embedErr) {
+    try {
+      t = await fetchFx(b);
+    } catch (fxErr) {
+      throw new Error(`${embedErr.message}; ${fxErr.message}`);
+    }
+  }
+  if (!t.media.length) throw new Error("tweet has no media");
   const old = b.media ?? [];
   const oldTags = old.find((m) => Array.isArray(m.tags))?.tags;
   const oldNsfw = old.some((m) => m.nsfw);
-  const media = (t.mediaDetails ?? []).map((m) => {
-    const out = {
-      type: m.type, // photo | video | animated_gif
-      url: m.media_url_https,
-      width: m.original_info?.width ?? null,
-      height: m.original_info?.height ?? null,
-    };
-    if (m.type !== "photo") out.video_url = bestVideoUrl(m.video_info?.variants);
-    if (oldTags) out.tags = [...oldTags];
-    if (oldNsfw) out.nsfw = true;
-    return out;
-  });
-  if (!media.length) throw new Error("tweet has no media");
-  b.media = media;
-  if (b.author && !b.author.name && t.user?.name) b.author.name = t.user.name;
+  for (const m of t.media) {
+    if (oldTags) m.tags = [...oldTags];
+    if (oldNsfw) m.nsfw = true;
+  }
+  b.media = t.media;
+  if (b.author && !b.author.name && t.name) b.author.name = t.name;
   if (!b.tweeted_at && t.created_at) b.tweeted_at = t.created_at;
 }
 
@@ -84,6 +135,8 @@ for (const f of allFiles) {
     continue;
   }
   files.push(f);
+  // posts parked by an earlier merge are retried quietly (see PARKED below).
+  if (f === "_no-images.json") for (const b of arr) b._retry = true;
   incoming.push(...arr);
 }
 incoming.sort(newestFirst);
@@ -110,7 +163,7 @@ for (const b of missing) {
   try {
     await fillMedia(b);
   } catch (err) {
-    console.log(`  failed: ${b.tweet_url} (${err.message})`);
+    if (!b._retry) console.log(`  failed: ${b.tweet_url} (${err.message})`);
   }
   if (++done % 25 === 0) console.log(`  ${done} / ${missing.length}`);
   await new Promise((r) => setTimeout(r, 150)); // be gentle with the endpoint
@@ -138,6 +191,11 @@ for (const b of fresh) {
   for (const m of b.media ?? []) m.checked = true;
 }
 
+// count parked posts by origin, then drop the internal marker before writing.
+const newlyParked = noMedia.filter((b) => !b._retry);
+const stillParked = noMedia.length - newlyParked.length;
+for (const b of incoming) delete b._retry;
+
 const merged = [...fresh, ...existing];
 await writeFile(FEED, JSON.stringify(merged), "utf8");
 
@@ -153,10 +211,11 @@ if (noMedia.length) await writeFile(PARKED, JSON.stringify(noMedia), "utf8");
 
 console.log(`files:    ${files.length} merged & deleted (${incoming.length} bookmarks)`);
 console.log(`new:      ${fresh.length} merged (${incoming.length - fresh.length - noMedia.length} dupes skipped)`);
+if (newlyParked.length) {
+  console.log(`WARNING:  ${newlyParked.length} new bookmarks have no images twitter will show us (see "failed" above).`);
+}
 if (noMedia.length) {
-  console.log(`WARNING:  ${noMedia.length} bookmarks had NO images in the export and were left out.`);
-  console.log(`          kept in "new bookmarks/_no-images.json" and retried on every merge. e.g.:`);
-  for (const b of noMedia.slice(0, 5)) console.log(`            ${b.tweet_url}`);
+  console.log(`parked:   ${noMedia.length} without images (${stillParked} from earlier merges) → "new bookmarks/_no-images.json", retried every merge`);
 }
 console.log(`feed:     ${existing.length} → ${merged.length} → ${FEED}`);
 if (skipped.length) {
