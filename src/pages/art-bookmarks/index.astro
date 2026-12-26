@@ -49,6 +49,7 @@ const TAG_FILTERS = [
 
 		<div class="header-controls" id="header-controls">
 			<button data-popup-open="info-popup">About & Disclaimer</button>
+			<button type="button" id="screensaver-open" class="header-button">Screensaver</button>
 
 			<div class="options">
 				<label class="card-size">
@@ -78,6 +79,12 @@ const TAG_FILTERS = [
 				<label class="only-animated">
 					<input type="checkbox" id="only-animated" />
 					Only animated
+				</label>
+
+				{/* randomizes the image order (re-shuffles every time it's turned on). */}
+				<label class="only-animated">
+					<input type="checkbox" id="shuffle" />
+					Shuffle
 				</label>
 
 				{/* dev-only review tracking for the big tagging pass (see script). */}
@@ -151,6 +158,14 @@ const TAG_FILTERS = [
 	<main>
 		<section class="gallery"></section>
 	</main>
+
+	{/* screensaver mode: full-screen black stage where random images from the
+	    current filter drift across. built + driven by the script (see
+	    startScreensaver). */}
+	<div id="screensaver" class="screensaver" hidden>
+		<button type="button" id="screensaver-close" class="screensaver-close">← Back</button>
+		<p class="screensaver-empty" hidden>Nothing matches the current filters.</p>
+	</div>
 	<Footer />
 	<GalleryCard />
 </Layout>
@@ -192,7 +207,8 @@ const TAG_FILTERS = [
 			display: none; /* only shown on narrow screens, see media query */
 		}
 
-		.header-controls > button[data-popup-open] {
+		.header-controls > button[data-popup-open],
+		.header-controls > .header-button {
 			flex: none;
 			padding: 0.4em 0.7em;
 			border: 1px solid #ccc;
@@ -329,7 +345,8 @@ const TAG_FILTERS = [
 			display: flex;
 		}
 
-		header .header-controls > button[data-popup-open] {
+		header .header-controls > button[data-popup-open],
+		header .header-controls > .header-button {
 			align-self: flex-start;
 		}
 
@@ -414,9 +431,110 @@ const TAG_FILTERS = [
 		opacity: 1;
 	}
 
+	/* ── screensaver mode ─────────────────────────────────────────────────── */
+	.screensaver {
+		position: fixed;
+		inset: 0;
+		z-index: 1000;
+		overflow: hidden;
+		background: #000;
+	}
+
+	.screensaver[hidden] {
+		display: none;
+	}
+
+	/* each drifting image. only transform is animated (GPU-composited), so the
+	   motion never triggers layout or paint. */
+	.screensaver .drift {
+		position: absolute;
+		top: 0;
+		left: 0;
+		display: block;
+		will-change: transform;
+	}
+
+	.screensaver .drift img,
+	.screensaver .drift video {
+		display: block;
+		width: 100%;
+		height: 100%;
+		object-fit: cover;
+		border-radius: 6px;
+		opacity: 0;
+		transition: opacity 0.6s;
+	}
+
+	.screensaver .drift .loaded {
+		opacity: 1;
+	}
+
+	.screensaver[data-blur="true"] .drift[data-nsfw="true"] img,
+	.screensaver[data-blur="true"] .drift[data-nsfw="true"] video {
+		filter: blur(24px);
+	}
+
+	.screensaver-close {
+		position: absolute;
+		top: 12px;
+		left: 12px;
+		z-index: 2;
+		padding: 0.5em 0.9em;
+		border: 1px solid rgba(255, 255, 255, 0.3);
+		border-radius: 6px;
+		background: rgba(0, 0, 0, 0.6);
+		color: #fff;
+		font: 600 14px/1 sans-serif;
+		cursor: pointer;
+	}
+
+	.screensaver-close:hover {
+		background: rgba(40, 40, 40, 0.9);
+	}
+
+	.screensaver-empty {
+		position: absolute;
+		inset: 0;
+		display: grid;
+		place-items: center;
+		margin: 0;
+		color: #888;
+		font: 16px sans-serif;
+	}
+
+	.screensaver-empty[hidden] {
+		display: none;
+	}
+
+	/* bookmark id chip (top-left, hover only) — lets a reported post be found */
+	.gallery .box .id-label {
+		position: absolute;
+		top: 4px;
+		left: 4px;
+		z-index: 1;
+		padding: 3px 6px;
+		border-radius: 4px;
+		font: 600 11px/1 sans-serif;
+		color: #fff;
+		background: rgba(37, 37, 37, 0.801);
+		pointer-events: none;
+		opacity: 0;
+		transition: opacity 0.12s;
+	}
+
+	.gallery .box:hover .id-label:not(:empty) {
+		opacity: 1;
+	}
+
+	/* dev: the admin toggles also sit top-left — push them below the id chip */
+	.gallery .box .id-label:not(:empty) ~ .admin-tags {
+		top: 26px;
+	}
+
 	/* touch devices can't hover — keep the artist chip visible so it's not lost */
 	@media (hover: none) {
-		.gallery .box .artist-label {
+		.gallery .box .artist-label,
+		.gallery .box .id-label:not(:empty) {
 			opacity: 1;
 		}
 	}
@@ -571,6 +689,8 @@ const TAG_FILTERS = [
 		height: number;
 		type: string;
 		tweet_url: string;
+		id?: number; // bookmark id (shared by every image of a post)
+		order: number; // position in the feed (newest first) — restores order after a shuffle
 		alt: string;
 		artist: string;
 		nsfw: boolean;
@@ -617,6 +737,8 @@ const TAG_FILTERS = [
 					height: m.height,
 					type: m.type,
 					tweet_url: b.tweet_url,
+					id: b.id,
+					order: items.length,
 					alt: `${b.author.name} (@${b.author.screen_name})`,
 					artist: b.author.name,
 					nsfw: Boolean(m.nsfw),
@@ -739,6 +861,8 @@ const TAG_FILTERS = [
 
 		const artistLabel = card.querySelector<HTMLElement>(".artist-label");
 		if (artistLabel) artistLabel.textContent = m.artist;
+		const idLabel = card.querySelector<HTMLElement>(".id-label");
+		if (idLabel && m.id != null) idLabel.textContent = `#${m.id}`;
 
 		if (m.video_url) {
 			// videos & animated gifs play inline: autoplay + loop, and always muted
@@ -904,6 +1028,183 @@ const TAG_FILTERS = [
 		el.textContent = `${done.toLocaleString()} / ${media.length.toLocaleString()} reviewed`;
 	}
 
+	// ── screensaver mode ───────────────────────────────────────────────────────
+	// the screen is split into horizontal lanes. each lane drifts its images
+	// right → left at its own constant speed, so nothing in a lane can catch up
+	// with or overlap the image ahead of it. one rAF loop just checks whether
+	// each lane has room for its next image; the motion itself is a linear
+	// transform animation the browser composites on the GPU. images come from
+	// `view`, so whatever the header filters show is what drifts by.
+	type Lane = {
+		top: number;
+		height: number;
+		speed: number; // px per second
+		gap: number; // space before the next image, re-rolled per image
+		last: { anim: Animation; width: number } | null;
+		anims: Set<Animation>;
+		paused: boolean;
+	};
+
+	let saverLanes: Lane[] = [];
+	let saverFrame = 0;
+	let saverResizeTimer = 0;
+	const saverEl = () => document.querySelector<HTMLElement>("#screensaver")!;
+	const rand = (min: number, max: number) => min + Math.random() * (max - min);
+
+	// creates one drifting image in `lane` whose left edge starts at screen x
+	// `startX` (the viewport's right edge for normal spawns; anywhere on screen
+	// for the initial fill, so the screen isn't empty at the start).
+	function spawnDrift(lane: Lane, startX: number) {
+		const m = view[Math.floor(Math.random() * view.length)];
+		const W = window.innerWidth;
+		const h = lane.height;
+		const w = Math.min(h * (m.width / m.height), W * 0.6);
+
+		const link = document.createElement("a");
+		link.className = "drift";
+		link.href = m.tweet_url;
+		link.target = "_blank";
+		link.rel = "noopener noreferrer";
+		link.title = `#${m.id ?? "?"} · ${m.artist}`;
+		link.style.cssText = `width:${w}px;height:${h}px;top:${lane.top}px`;
+		if (m.nsfw) link.dataset.nsfw = "true";
+
+		let media: HTMLImageElement | HTMLVideoElement;
+		if (m.video_url) {
+			const video = document.createElement("video");
+			video.src = m.video_url;
+			video.poster = m.url;
+			video.muted = video.loop = video.autoplay = video.playsInline = true;
+			video.addEventListener("loadeddata", () => video.classList.add("loaded"), { once: true });
+			media = video;
+		} else {
+			const img = document.createElement("img");
+			img.decoding = "async";
+			img.alt = m.alt;
+			img.addEventListener("load", () => img.classList.add("loaded"), { once: true });
+			img.src = m.url;
+			media = img;
+		}
+		link.appendChild(media);
+
+		// hovering pauses the whole lane, so an image can be clicked calmly
+		// without the one behind it running into it.
+		// mouse only: a tap on touch screens never gets a matching "leave".
+		link.addEventListener("pointerenter", (e) => e.pointerType === "mouse" && setLanePaused(lane, true));
+		link.addEventListener("pointerleave", (e) => e.pointerType === "mouse" && setLanePaused(lane, false));
+
+		saverEl().appendChild(link);
+		const anim = link.animate(
+			[{ transform: `translateX(${W}px)` }, { transform: `translateX(${-w}px)` }],
+			{ duration: ((W + w) / lane.speed) * 1000, easing: "linear" },
+		);
+		anim.currentTime = ((W - startX) / lane.speed) * 1000;
+		if (lane.paused) anim.pause();
+		lane.anims.add(anim);
+		anim.onfinish = () => {
+			lane.anims.delete(anim);
+			link.remove();
+		};
+		lane.last = { anim, width: w };
+		lane.gap = rand(40, 260);
+	}
+
+	function setLanePaused(lane: Lane, paused: boolean) {
+		lane.paused = paused;
+		for (const a of lane.anims) paused ? a.pause() : a.play();
+	}
+
+	// right edge (screen x) of the lane's newest image, from its animation clock.
+	function laneTail(lane: Lane): number {
+		if (!lane.last) return -Infinity;
+		const t = Number(lane.last.anim.currentTime ?? 0) / 1000;
+		return window.innerWidth - lane.speed * t + lane.last.width;
+	}
+
+	function saverTick() {
+		const W = window.innerWidth;
+		for (const lane of saverLanes) {
+			if (!lane.paused && laneTail(lane) <= W - lane.gap) spawnDrift(lane, W);
+		}
+		saverFrame = requestAnimationFrame(saverTick);
+	}
+
+	// (re)builds the lanes for the current viewport and fills them.
+	function buildSaver() {
+		const el = saverEl();
+		cancelAnimationFrame(saverFrame);
+		for (const lane of saverLanes) for (const a of lane.anims) a.cancel();
+		el.querySelectorAll(".drift").forEach((d) => d.remove());
+		saverLanes = [];
+
+		el.dataset.blur = String(blurExplicit);
+		el.querySelector<HTMLElement>(".screensaver-empty")!.hidden = view.length > 0;
+		if (!view.length) return;
+
+		const W = window.innerWidth;
+		const H = window.innerHeight;
+		const count = Math.max(2, Math.round(H / 260));
+		const laneH = H / count;
+		for (let i = 0; i < count; i++) {
+			const height = laneH * rand(0.7, 0.9);
+			const lane: Lane = {
+				top: i * laneH + (laneH - height) / 2,
+				height,
+				speed: rand(30, 75),
+				gap: 0,
+				last: null,
+				anims: new Set(),
+				paused: false,
+			};
+			saverLanes.push(lane);
+			// initial fill: lay images across the screen from a random start.
+			let x = rand(0, W * 0.4);
+			while (x < W) {
+				spawnDrift(lane, x);
+				x = laneTail(lane) + lane.gap;
+			}
+		}
+		saverFrame = requestAnimationFrame(saverTick);
+	}
+
+	function onSaverResize() {
+		clearTimeout(saverResizeTimer);
+		saverResizeTimer = window.setTimeout(buildSaver, 250);
+	}
+
+	function onSaverKey(e: KeyboardEvent) {
+		if (e.key === "Escape") stopScreensaver();
+	}
+
+	// rAF stops in a background tab while the animations keep running out, so
+	// coming back would show a half-empty screen — rebuild it fresh instead.
+	function onSaverVisible() {
+		if (!document.hidden) buildSaver();
+	}
+
+	function startScreensaver() {
+		saverEl().hidden = false;
+		document.documentElement.style.overflow = "hidden"; // freeze the gallery behind it
+		buildSaver();
+		window.addEventListener("resize", onSaverResize);
+		document.addEventListener("keydown", onSaverKey);
+		document.addEventListener("visibilitychange", onSaverVisible);
+	}
+
+	function stopScreensaver() {
+		cancelAnimationFrame(saverFrame);
+		clearTimeout(saverResizeTimer);
+		for (const lane of saverLanes) for (const a of lane.anims) a.cancel();
+		saverLanes = [];
+		const el = saverEl();
+		el.querySelectorAll(".drift").forEach((d) => d.remove());
+		el.hidden = true;
+		document.documentElement.style.overflow = "";
+		window.removeEventListener("resize", onSaverResize);
+		document.removeEventListener("keydown", onSaverKey);
+		document.removeEventListener("visibilitychange", onSaverVisible);
+	}
+
 	async function init() {
 		const res = await fetch("/art-bookmarks/data/bookmarks.clean.json");
 		const bookmarks = await res.json();
@@ -973,6 +1274,30 @@ const TAG_FILTERS = [
 			only_animated.addEventListener("change", () => {
 				onlyAnimated = only_animated.checked;
 				applyFilter();
+				layout();
+			});
+		}
+
+		document.querySelector("#screensaver-open")?.addEventListener("click", startScreensaver);
+		document.querySelector("#screensaver-close")?.addEventListener("click", stopScreensaver);
+
+		// "Shuffle" — fisher-yates over the cached media array (O(n), well under a
+		// millisecond for ~15k items), then the usual filter + windowed layout, so
+		// it costs the same as flipping any other filter. off restores feed order.
+		const shuffle = document.querySelector<HTMLInputElement>("#shuffle");
+		if (shuffle) {
+			shuffle.checked = false; // browsers may restore a stale checked state on reload
+			shuffle.addEventListener("change", () => {
+				if (shuffle.checked) {
+					for (let i = media.length - 1; i > 0; i--) {
+						const j = Math.floor(Math.random() * (i + 1));
+						[media[i], media[j]] = [media[j], media[i]];
+					}
+				} else {
+					media.sort((a, b) => a.order - b.order);
+				}
+				applyFilter();
+				window.scrollTo({ top: 0 }); // a new order — start from the top
 				layout();
 			});
 		}

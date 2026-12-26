@@ -234,6 +234,15 @@ const stillParked = noMedia.length - newlyParked.length;
 for (const b of incoming) delete b._retry;
 
 const merged = [...fresh, ...existing];
+
+// every bookmark gets a short numeric id (shown on hover in the gallery) so a
+// specific post is easy to find later. ids are handed out oldest-first, never
+// change once given, and a removed post just leaves a gap.
+let nextId = Math.max(0, ...merged.map((b) => b.id ?? 0)) + 1;
+for (const b of merged.filter((b) => b.id == null).sort((a, b) => -newestFirst(a, b))) {
+  b.id = nextId++;
+}
+
 await writeFile(FEED, JSON.stringify(merged), "utf8");
 
 // remove the source files now that they've been merged in.
