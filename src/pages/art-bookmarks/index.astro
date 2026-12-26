@@ -1106,7 +1106,7 @@ const TAG_FILTERS = [
 			link.remove();
 		};
 		lane.last = { anim, width: w };
-		lane.gap = rand(40, 260);
+		lane.gap = rand(16, 100);
 	}
 
 	function setLanePaused(lane: Lane, paused: boolean) {
@@ -1143,10 +1143,12 @@ const TAG_FILTERS = [
 
 		const W = window.innerWidth;
 		const H = window.innerHeight;
-		const count = Math.max(2, Math.round(H / 260));
+		// lane count follows the card-size slider: each lane is slightly taller than
+		// targetRowHeight, so drifting images come out about the size of the cards.
+		const count = Math.max(1, Math.round(H / (targetRowHeight * 1.07)));
 		const laneH = H / count;
 		for (let i = 0; i < count; i++) {
-			const height = laneH * rand(0.7, 0.9);
+			const height = laneH * rand(0.9, 0.96);
 			const lane: Lane = {
 				top: i * laneH + (laneH - height) / 2,
 				height,
