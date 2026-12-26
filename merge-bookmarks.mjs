@@ -64,6 +64,38 @@ async function fetchFx(b) {
   };
 }
 
+// ── vxtwitter lookup (last fallback) ───────────────────────────────────────
+// fxtwitter 404s on some sensitive-flagged posts that api.vxtwitter.com still
+// serves. only the public tweet url is sent.
+async function fetchVx(b) {
+  const path = b.tweet_url.match(/x\.com\/([^/]+\/status\/\d+)/)?.[1];
+  if (!path) throw new Error("no tweet path in url");
+  const res = await fetch(`https://api.vxtwitter.com/${path}`);
+  if (!res.ok) throw new Error(`vxtwitter http ${res.status}`);
+  // on failure vxtwitter answers 200 with an html error page, not json.
+  let t;
+  try {
+    t = JSON.parse(await res.text());
+  } catch {
+    throw new Error("vxtwitter: not found (deleted, private or suspended?)");
+  }
+  return {
+    name: t.user_name,
+    created_at: t.date_epoch ? new Date(t.date_epoch * 1000).toISOString() : undefined,
+    media: (t.media_extended ?? []).map((m) =>
+      m.type === "image"
+        ? { type: "photo", url: m.url.split("?")[0], width: m.size?.width, height: m.size?.height }
+        : {
+            type: m.type === "gif" ? "animated_gif" : "video",
+            url: m.thumbnail_url, // poster frame
+            width: m.size?.width,
+            height: m.size?.height,
+            video_url: m.url,
+          },
+    ),
+  };
+}
+
 // twitter's own embed endpoint, mapped to the same shape as fetchFx.
 async function fetchEmbed(id) {
   const t = await fetchTweet(id);
@@ -96,8 +128,13 @@ async function fillMedia(b) {
   } catch (embedErr) {
     try {
       t = await fetchFx(b);
+      if (!t.media.length) throw new Error("fxtwitter: no media");
     } catch (fxErr) {
-      throw new Error(`${embedErr.message}; ${fxErr.message}`);
+      try {
+        t = await fetchVx(b);
+      } catch (vxErr) {
+        throw new Error(`${embedErr.message}; ${fxErr.message}; ${vxErr.message}`);
+      }
     }
   }
   if (!t.media.length) throw new Error("tweet has no media");
